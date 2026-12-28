@@ -1,0 +1,205 @@
+// Minimal screen-space subsurface scattering for learning purposes.
+//
+//   SetupCS     : irradiance = SceneColor / BaseColor, A = linear depth (0 for non-SSS pixels)
+//   BlurCS      : 1D blur (run horizontally then vertically) weighted by the Burley normalized diffusion profile
+//   RecombineCS : irradiance * BaseColor
+//
+// Compare with the engine version:
+//   Engine/Shaders/Private/PostProcessSubsurface.usf      (SetupIndirectCS / SubsurfaceRecombinePS)
+//   Engine/Shaders/Private/SubsurfaceBurleyNormalized.ush (BurleyNormalizedSS)
+//   Engine/Shaders/Private/SeparableSSS.ush               (SSSSBlurPS)
+
+#include "/Engine/Private/Common.ush"
+#include "/Engine/Private/DeferredShadingCommon.ush"
+
+int2 ViewMin;
+int2 ViewSize;
+
+RWTexture2D<float4> OutputTexture;
+
+bool IsSubsurfacePixel(FGBufferData GBuffer)
+{
+	// CustomData.a holds the material's Opacity input (= SSS strength) for this shading model.
+	return GBuffer.ShadingModelID == SHADINGMODELID_SUBSURFACE_PROFILE && GBuffer.CustomData.a > 0.01f;
+}
+
+float3 GetSafeBaseColor(FGBufferData GBuffer)
+{
+	// StoredBaseColor is the real base color even when the engine's SSS has whitened BaseColor.
+	return max(GBuffer.StoredBaseColor, 0.02f);
+}
+
+//------------------------------------------------------------------------------
+// 1. Setup
+
+Texture2D SceneColorTexture;
+
+[numthreads(THREADGROUP_SIZE, THREADGROUP_SIZE, 1)]
+void SetupCS(uint2 DispatchThreadId : SV_DispatchThreadID)
+{
+	if (any(DispatchThreadId >= uint2(ViewSize)))
+	{
+		return;
+	}
+	const uint2 PixelPos = ViewMin + DispatchThreadId;
+
+	const FGBufferData GBuffer = GetGBufferDataUint(PixelPos);
+	float4 Out = 0;
+
+	if (IsSubsurfacePixel(GBuffer))
+	{
+		// Divide the base color out so that albedo detail (freckles, pores) does not get blurred.
+		// NOTE: specular is still mixed into SceneColor here and gets blurred too.
+		//       The engine avoids that by splitting diffuse / specular during lighting (see ReconstructLighting()).
+		const float3 SceneColor = SceneColorTexture.Load(int3(PixelPos, 0)).rgb;
+		Out.rgb = SceneColor / GetSafeBaseColor(GBuffer);
+		Out.a = CalcSceneDepth(PixelPos);
+	}
+
+	OutputTexture[PixelPos] = Out;
+}
+
+//------------------------------------------------------------------------------
+// 2. Separable blur
+
+Texture2D InputTexture;
+int2 BlurDirection;
+float3 DiffuseMeanFreePathMM;
+int NumSamples;
+float MaxRadiusPixels;
+
+// Burley normalized diffusion:  R(r) = A * s * (exp(-s*r) + exp(-s*r/3)) / (8 * PI * r),  s = 1 / d
+// For a 1D kernel we weight by r * R(r); the constant factors cancel in the normalization below,
+// which leaves exp(-r/d) + exp(-r/(3d)).
+float3 BurleyWeight(float RadiusMM, float3 ShapeD)
+{
+	return exp(-RadiusMM / ShapeD) + exp(-RadiusMM / (3.0f * ShapeD));
+}
+
+// Scaling factor between the diffuse mean free path and the shape parameter d (Christensen & Burley 2015, "searchlight" fit).
+// Same as GetSearchLightDiffuseScalingFactor() in Engine/Source/Runtime/Engine/Private/Rendering/BurleyNormalizedSSS.cpp
+float3 GetSearchLightScalingFactor(float3 SurfaceAlbedo)
+{
+	const float3 X = SurfaceAlbedo - 0.33f;
+	return 3.5f + 100.0f * (X * X) * (X * X);
+}
+
+[numthreads(THREADGROUP_SIZE, THREADGROUP_SIZE, 1)]
+void BlurCS(uint2 DispatchThreadId : SV_DispatchThreadID)
+{
+	if (any(DispatchThreadId >= uint2(ViewSize)))
+	{
+		return;
+	}
+	const int2 PixelPos = ViewMin + int2(DispatchThreadId);
+
+	const float4 Center = InputTexture.Load(int3(PixelPos, 0));
+	if (Center.a <= 0.0f)
+	{
+		OutputTexture[PixelPos] = Center;
+		return;
+	}
+
+	const FGBufferData GBuffer = GetGBufferDataUint(PixelPos);
+
+	// Like the engine, Opacity shrinks the scattering distance rather than fading the effect.
+	const float Opacity = GBuffer.CustomData.a;
+	const float3 DMFP = max(DiffuseMeanFreePathMM * Opacity, 1e-3f);
+	const float3 ShapeD = DMFP / GetSearchLightScalingFactor(GetSafeBaseColor(GBuffer));
+
+	// Size of one pixel in mm at this depth (1 UU = 1 cm).
+	const float DepthCM = Center.a;
+	const float PixelSizeMM = 2.0f * DepthCM / (View.ViewToClip[0][0] * ViewSize.x) * 10.0f;
+
+	// The kernel covers 3x the largest DMFP (the engine uses the same range in ComputeMirroredBSSSKernel()).
+	const float RadiusPixels = min(3.0f * max3(DMFP.x, DMFP.y, DMFP.z) / PixelSizeMM, MaxRadiusPixels);
+	if (RadiusPixels < 0.5f)
+	{
+		OutputTexture[PixelPos] = Center;
+		return;
+	}
+	const float StepPixels = RadiusPixels / NumSamples;
+
+	float3 ColorSum = 0;
+	float3 WeightSum = 0;
+
+	for (int i = -NumSamples; i <= NumSamples; ++i)
+	{
+		const int2 SamplePos = clamp(PixelPos + int2(round(BlurDirection * (i * StepPixels))), ViewMin, ViewMin + ViewSize - 1);
+		float4 Sample = InputTexture.Load(int3(SamplePos, 0));
+
+		// Outside the SSS surface: reuse the center so light does not bleed in from other objects
+		// (SSSS_FOLLOW_SURFACE in the engine's SeparableSSS.ush does something similar).
+		if (Sample.a <= 0.0f)
+		{
+			Sample = Center;
+		}
+
+		// Distance on the surface, including the depth difference (bilateral term).
+		const float DistanceMM = abs(i) * StepPixels * PixelSizeMM;
+		const float DeltaDepthMM = (Sample.a - Center.a) * 10.0f;
+		const float RadiusMM = sqrt(DistanceMM * DistanceMM + DeltaDepthMM * DeltaDepthMM);
+
+		const float3 Weight = BurleyWeight(RadiusMM, ShapeD);
+		ColorSum += Weight * Sample.rgb;
+		WeightSum += Weight;
+	}
+
+	OutputTexture[PixelPos] = float4(ColorSum / max(WeightSum, 1e-6f), Center.a);
+}
+
+//------------------------------------------------------------------------------
+// 3. Recombine
+
+Texture2D SetupTexture;
+Texture2D BlurredTexture;
+float SplitFraction;
+int DebugMode;
+
+[numthreads(THREADGROUP_SIZE, THREADGROUP_SIZE, 1)]
+void RecombineCS(uint2 DispatchThreadId : SV_DispatchThreadID)
+{
+	if (any(DispatchThreadId >= uint2(ViewSize)))
+	{
+		return;
+	}
+	const uint2 PixelPos = ViewMin + DispatchThreadId;
+
+	const float4 SceneColor = SceneColorTexture.Load(int3(PixelPos, 0));
+	const FGBufferData GBuffer = GetGBufferDataUint(PixelPos);
+	const bool bIsSubsurface = IsSubsurfacePixel(GBuffer);
+
+	float4 Out = SceneColor;
+
+	// Left of the split line stays untouched (no SSS and no debug view), so it is always the reference image.
+	const bool bShowOriginal = SplitFraction > 0.0f && DispatchThreadId.x < SplitFraction * ViewSize.x;
+
+	if (bShowOriginal)
+	{
+		// Keep SceneColor as is.
+	}
+	else if (DebugMode == 1)
+	{
+		Out.rgb = bIsSubsurface ? float3(GBuffer.CustomData.a, 0, 0) : SceneColor.rgb * 0.1f;
+	}
+	else if (DebugMode == 2)
+	{
+		Out.rgb = SetupTexture.Load(int3(PixelPos, 0)).rgb;
+	}
+	else if (DebugMode == 3)
+	{
+		Out.rgb = BlurredTexture.Load(int3(PixelPos, 0)).rgb;
+	}
+	else if (bIsSubsurface)
+	{
+		Out.rgb = BlurredTexture.Load(int3(PixelPos, 0)).rgb * GetSafeBaseColor(GBuffer);
+	}
+
+	// Split line
+	if (SplitFraction > 0.0f && DispatchThreadId.x == uint(SplitFraction * ViewSize.x))
+	{
+		Out.rgb = float3(1, 1, 0) * View.PreExposure;
+	}
+
+	OutputTexture[PixelPos] = Out;
+}

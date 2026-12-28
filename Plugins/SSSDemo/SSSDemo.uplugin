@@ -1,0 +1,19 @@
+{
+	"FileVersion": 3,
+	"Version": 1,
+	"VersionName": "0.1",
+	"FriendlyName": "SSS Demo",
+	"Description": "Minimal screen-space subsurface scattering (separable Burley) implemented with a SceneViewExtension and compute shaders, for learning purposes.",
+	"Category": "Rendering",
+	"CreatedBy": "",
+	"CanContainContent": true,
+	"EnabledByDefault": true,
+	"Installed": false,
+	"Modules": [
+		{
+			"Name": "SSSDemo",
+			"Type": "Runtime",
+			"LoadingPhase": "PostConfigInit"
+		}
+	]
+}
