@@ -2,9 +2,11 @@
 
 #include "DataDrivenShaderPlatformInfo.h"
 #include "GlobalShader.h"
+#include "HAL/IConsoleManager.h"
 #include "PostProcess/PostProcessMaterialInputs.h"
 #include "RenderGraphBuilder.h"
 #include "RenderGraphUtils.h"
+#include "RenderingThread.h"
 #include "SceneTexturesConfig.h"
 #include "SceneView.h"
 #include "ScreenPass.h"
@@ -40,7 +42,22 @@ static TAutoConsoleVariable<float> CVarSSSDemoMaxRadius(
 
 static TAutoConsoleVariable<float> CVarSSSDemoSplit(
 	TEXT("r.SSSDemo.Split"), 0.0f,
-	TEXT("0: off. (0, 1): show the original image left of this screen fraction and the SSS result right of it."),
+	TEXT("0: off (the whole screen is the right side). (0, 1): position of the split line as a screen fraction.\n")
+	TEXT("What each side shows is set by r.SSSDemo.Left and r.SSSDemo.Right."),
+	ECVF_RenderThreadSafe);
+
+static TAutoConsoleVariable<int32> CVarSSSDemoLeft(
+	TEXT("r.SSSDemo.Left"), 0,
+	TEXT("Left of the split line.\n")
+	TEXT(" 0: no SSS\n")
+	TEXT(" 1: engine SSS (still image, captured while r.SubsurfaceScattering was 1)"),
+	ECVF_RenderThreadSafe);
+
+static TAutoConsoleVariable<int32> CVarSSSDemoRight(
+	TEXT("r.SSSDemo.Right"), 1,
+	TEXT("Right of the split line.\n")
+	TEXT(" 0: no SSS\n")
+	TEXT(" 1: SSSDemo's own SSS"),
 	ECVF_RenderThreadSafe);
 
 static TAutoConsoleVariable<int32> CVarSSSDemoDebug(
@@ -127,6 +144,12 @@ public:
 		SHADER_PARAMETER_RDG_TEXTURE(Texture2D, BlurredTexture)
 		SHADER_PARAMETER(FIntPoint, ViewMin)
 		SHADER_PARAMETER(FIntPoint, ViewSize)
+		SHADER_PARAMETER_RDG_TEXTURE(Texture2D, EngineCaptureTexture)
+		SHADER_PARAMETER_SAMPLER(SamplerState, EngineCaptureSampler)
+		SHADER_PARAMETER(float, EngineCaptureScale)
+		SHADER_PARAMETER(int32, LeftMode)
+		SHADER_PARAMETER(int32, RightMode)
+		SHADER_PARAMETER(int32, bWarnSplitLine)
 		SHADER_PARAMETER(float, SplitFraction)
 		SHADER_PARAMETER(int32, DebugMode)
 		SHADER_PARAMETER_RDG_TEXTURE_UAV(RWTexture2D<float4>, OutputTexture)
@@ -136,6 +159,14 @@ IMPLEMENT_GLOBAL_SHADER(FSSSDemoRecombineCS, "/Plugin/SSSDemo/Private/SSSDemo.us
 
 //------------------------------------------------------------------------------
 // View extension
+
+// Same condition as IsSubsurfaceEnabled() in PostProcessSubsurface.cpp (not exported by the Renderer module).
+static bool IsEngineSSSEnabled_RenderThread()
+{
+	static const TConsoleVariableData<int32>* CVarEnabled = IConsoleManager::Get().FindTConsoleVariableDataInt(TEXT("r.SubsurfaceScattering"));
+	static const TConsoleVariableData<float>* CVarScale = IConsoleManager::Get().FindTConsoleVariableDataFloat(TEXT("r.SSS.Scale"));
+	return CVarEnabled && CVarEnabled->GetValueOnRenderThread() != 0 && CVarScale && CVarScale->GetValueOnRenderThread() > 0.0f;
+}
 
 FSSSDemoViewExtension::FSSSDemoViewExtension(const FAutoRegister& AutoRegister)
 	: FSceneViewExtensionBase(AutoRegister)
@@ -151,6 +182,55 @@ void FSSSDemoViewExtension::SubscribeToPostProcessingPass(EPostProcessingPass Pa
 	}
 }
 
+void FSSSDemoViewExtension::ReleaseCaptures()
+{
+	ENQUEUE_RENDER_COMMAND(SSSDemoReleaseCaptures)(
+		[Self = StaticCastSharedRef<FSSSDemoViewExtension>(AsShared())](FRHICommandListImmediate&)
+		{
+			Self->EngineCaptures.Empty();
+		});
+	FlushRenderingCommands();
+}
+
+void FSSSDemoViewExtension::CaptureEngineResult_RenderThread(FRDGBuilder& GraphBuilder, const FSceneView& View, const FScreenPassTexture& SceneColor)
+{
+	// Only persistent views (editor viewports, game) can be recognized again next frame.
+	const uint32 ViewKey = View.GetViewKey();
+	if (!View.State || ViewKey == 0 || View.bIsSceneCapture)
+	{
+		return;
+	}
+
+	// Keep a few views at most; drop the one that was captured longest ago.
+	constexpr int32 MaxCaptures = 4;
+	if (!EngineCaptures.Contains(ViewKey) && EngineCaptures.Num() >= MaxCaptures)
+	{
+		uint32 OldestKey = 0;
+		uint32 OldestFrame = MAX_uint32;
+		for (const TPair<uint32, FEngineCapture>& Pair : EngineCaptures)
+		{
+			if (Pair.Value.LastFrame <= OldestFrame)
+			{
+				OldestKey = Pair.Key;
+				OldestFrame = Pair.Value.LastFrame;
+			}
+		}
+		EngineCaptures.Remove(OldestKey);
+	}
+
+	const FIntPoint ViewSize = SceneColor.ViewRect.Size();
+	const FRDGTextureDesc Desc = FRDGTextureDesc::Create2D(ViewSize, SceneColor.Texture->Desc.Format, FClearValueBinding::None, TexCreate_ShaderResource);
+	FRDGTextureRef Texture = GraphBuilder.CreateTexture(Desc, TEXT("SSSDemo.EngineCapture"));
+	AddCopyTexturePass(GraphBuilder, SceneColor.Texture, Texture, SceneColor.ViewRect.Min, FIntPoint::ZeroValue, ViewSize);
+
+	FEngineCapture& Capture = EngineCaptures.FindOrAdd(ViewKey);
+	Capture.Texture = GraphBuilder.ConvertToExternalTexture(Texture);
+	Capture.ViewMatrix = View.ViewMatrices.GetViewMatrix();
+	Capture.ProjectionMatrix = View.ViewMatrices.GetProjectionNoAAMatrix();
+	Capture.PreExposure = View.State->GetPreExposure();
+	Capture.LastFrame = GFrameNumberRenderThread;
+}
+
 FScreenPassTexture FSSSDemoViewExtension::RenderSSS_RenderThread(FRDGBuilder& GraphBuilder, const FSceneView& View, const FPostProcessMaterialInputs& Inputs)
 {
 	if (!Inputs.SceneTextures.SceneTextures)
@@ -162,6 +242,20 @@ FScreenPassTexture FSSSDemoViewExtension::RenderSSS_RenderThread(FRDGBuilder& Gr
 
 	// Scene color may be a slice of a texture array (e.g. stereo); work on a plain 2D texture.
 	const FScreenPassTexture SceneColor = FScreenPassTexture::CopyFromSlice(GraphBuilder, Inputs.GetInput(EPostProcessMaterialInput::SceneColor));
+	const int32 DebugMode = CVarSSSDemoDebug.GetValueOnRenderThread();
+
+	if (IsEngineSSSEnabled_RenderThread())
+	{
+		// SceneColor already contains the engine's SSS: remember it for the left side.
+		CaptureEngineResult_RenderThread(GraphBuilder, View, SceneColor);
+
+		// Blurring it again would stack both effects, so show the engine's result as is.
+		if (DebugMode == 0)
+		{
+			return Inputs.ReturnUntouchedSceneColorForPostProcessing(GraphBuilder);
+		}
+	}
+
 	const FIntRect ViewRect = SceneColor.ViewRect;
 	const FIntPoint ViewSize = ViewRect.Size();
 	const FIntPoint Extent = SceneColor.Texture->Desc.Extent;
@@ -227,8 +321,24 @@ FScreenPassTexture FSSSDemoViewExtension::RenderSSS_RenderThread(FRDGBuilder& Gr
 		Parameters->BlurredTexture = BlurVTexture;
 		Parameters->ViewMin = ViewRect.Min;
 		Parameters->ViewSize = ViewSize;
+
+		const int32 LeftMode = CVarSSSDemoLeft.GetValueOnRenderThread();
+		const FEngineCapture* Capture = LeftMode == 1 ? EngineCaptures.Find(View.GetViewKey()) : nullptr;
+		const bool bHasCapture = Capture && Capture->Texture.IsValid() && View.State;
+		const bool bSameCamera = bHasCapture
+			&& Capture->ViewMatrix.Equals(View.ViewMatrices.GetViewMatrix(), 1e-3)
+			&& Capture->ProjectionMatrix.Equals(View.ViewMatrices.GetProjectionNoAAMatrix(), 1e-3);
+
+		// Without a capture the left side falls back to "no SSS"; SceneColor is bound only to have a valid texture.
+		Parameters->EngineCaptureTexture = bHasCapture ? GraphBuilder.RegisterExternalTexture(Capture->Texture) : SceneColor.Texture;
+		Parameters->EngineCaptureSampler = TStaticSamplerState<SF_Bilinear, AM_Clamp, AM_Clamp, AM_Clamp>::GetRHI();
+		// Scene color is stored pre-exposed: convert from the exposure at capture time to the current one.
+		Parameters->EngineCaptureScale = bHasCapture ? View.State->GetPreExposure() / FMath::Max(Capture->PreExposure, UE_SMALL_NUMBER) : 1.0f;
+		Parameters->LeftMode = bHasCapture ? 1 : 0;
+		Parameters->RightMode = CVarSSSDemoRight.GetValueOnRenderThread();
+		Parameters->bWarnSplitLine = (LeftMode == 1 && !bSameCamera) ? 1 : 0;
 		Parameters->SplitFraction = FMath::Clamp(CVarSSSDemoSplit.GetValueOnRenderThread(), 0.0f, 1.0f);
-		Parameters->DebugMode = CVarSSSDemoDebug.GetValueOnRenderThread();
+		Parameters->DebugMode = DebugMode;
 		Parameters->OutputTexture = GraphBuilder.CreateUAV(OutputTexture);
 
 		TShaderMapRef<FSSSDemoRecombineCS> Shader(ShaderMap);

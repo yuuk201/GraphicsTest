@@ -153,6 +153,12 @@ void BlurCS(uint2 DispatchThreadId : SV_DispatchThreadID)
 
 Texture2D SetupTexture;
 Texture2D BlurredTexture;
+Texture2D EngineCaptureTexture;		// Frame rendered with the engine's SSS
+SamplerState EngineCaptureSampler;
+float EngineCaptureScale;			// Pre-exposure now / at capture time
+int LeftMode;						// 0: no SSS, 1: engine SSS
+int RightMode;						// 0: no SSS, 1: own SSS
+int bWarnSplitLine;					// The capture is missing or was taken from another camera
 float SplitFraction;
 int DebugMode;
 
@@ -171,12 +177,16 @@ void RecombineCS(uint2 DispatchThreadId : SV_DispatchThreadID)
 
 	float4 Out = SceneColor;
 
-	// Left of the split line stays untouched (no SSS and no debug view), so it is always the reference image.
-	const bool bShowOriginal = SplitFraction > 0.0f && DispatchThreadId.x < SplitFraction * ViewSize.x;
+	// The left side is the reference image, so debug views never show there.
+	const bool bIsLeft = SplitFraction > 0.0f && DispatchThreadId.x < SplitFraction * ViewSize.x;
 
-	if (bShowOriginal)
+	if (bIsLeft)
 	{
-		// Keep SceneColor as is.
+		if (LeftMode == 1)
+		{
+			const float2 CaptureUV = (DispatchThreadId + 0.5f) / float2(ViewSize);
+			Out.rgb = EngineCaptureTexture.SampleLevel(EngineCaptureSampler, CaptureUV, 0).rgb * EngineCaptureScale;
+		}
 	}
 	else if (DebugMode == 1)
 	{
@@ -190,15 +200,15 @@ void RecombineCS(uint2 DispatchThreadId : SV_DispatchThreadID)
 	{
 		Out.rgb = BlurredTexture.Load(int3(PixelPos, 0)).rgb;
 	}
-	else if (bIsSubsurface)
+	else if (RightMode == 1 && bIsSubsurface)
 	{
 		Out.rgb = BlurredTexture.Load(int3(PixelPos, 0)).rgb * GetSafeBaseColor(GBuffer);
 	}
 
-	// Split line
+	// Split line: yellow, or red when the engine image on the left cannot be trusted
 	if (SplitFraction > 0.0f && DispatchThreadId.x == uint(SplitFraction * ViewSize.x))
 	{
-		Out.rgb = float3(1, 1, 0) * View.PreExposure;
+		Out.rgb = (bWarnSplitLine ? float3(1, 0, 0) : float3(1, 1, 0)) * View.PreExposure;
 	}
 
 	OutputTexture[PixelPos] = Out;

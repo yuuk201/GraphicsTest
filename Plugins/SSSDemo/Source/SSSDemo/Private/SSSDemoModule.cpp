@@ -19,11 +19,22 @@ void FSSSDemoModule::StartupModule()
 	{
 		ViewExtension = FSceneViewExtensions::NewExtension<FSSSDemoViewExtension>();
 	});
+
+	// The extension owns GPU textures, which must be released while the RHI is still alive.
+	EnginePreExitHandle = FCoreDelegates::OnEnginePreExit.AddLambda([this]()
+	{
+		if (ViewExtension)
+		{
+			ViewExtension->ReleaseCaptures();
+			ViewExtension.Reset();
+		}
+	});
 }
 
 void FSSSDemoModule::ShutdownModule()
 {
 	FCoreDelegates::OnPostEngineInit.Remove(PostEngineInitHandle);
+	FCoreDelegates::OnEnginePreExit.Remove(EnginePreExitHandle);
 	ViewExtension.Reset();
 }
 

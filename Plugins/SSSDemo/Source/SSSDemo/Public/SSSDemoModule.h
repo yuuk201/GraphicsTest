@@ -14,4 +14,5 @@ public:
 private:
 	TSharedPtr<FSSSDemoViewExtension, ESPMode::ThreadSafe> ViewExtension;
 	FDelegateHandle PostEngineInitHandle;
+	FDelegateHandle EnginePreExitHandle;
 };
