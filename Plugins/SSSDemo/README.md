@@ -102,6 +102,10 @@ SceneColor ÷ BaseColor ─→ [2] ブラー前の照度（Setup の結果）
 
 `r.SSSDemo.Split` と併用した場合、デバッグ表示は分割線の右側にだけ出ます。左側は `r.SSSDemo.Left` の表示のままです。
 
+## 関連資料
+
+- [DefaultLit / Subsurface Profile / エンジン SSS の比較](Docs/ShadingModelComparison.md)（画像と数値つき）
+
 ## エンジン版との対応
 
 | このデモ | エンジン |
